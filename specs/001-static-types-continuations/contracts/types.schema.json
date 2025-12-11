@@ -1,0 +1,114 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "cantrip-types",
+  "title": "Cantrip Type System Schema",
+  "description": "Type representations for the Cantrip type system",
+
+  "definitions": {
+    "Type": {
+      "oneOf": [
+        { "$ref": "#/definitions/PrimitiveType" },
+        { "$ref": "#/definitions/RefType" },
+        { "$ref": "#/definitions/FuncType" },
+        { "$ref": "#/definitions/StructType" },
+        { "$ref": "#/definitions/AnyType" }
+      ]
+    },
+
+    "PrimitiveType": {
+      "type": "object",
+      "required": ["kind", "name"],
+      "properties": {
+        "kind": { "const": "primitive" },
+        "name": {
+          "enum": ["i32", "i64", "f32", "f64", "v128", "funcref", "externref"]
+        }
+      }
+    },
+
+    "RefType": {
+      "type": "object",
+      "required": ["kind", "target"],
+      "properties": {
+        "kind": { "const": "ref" },
+        "target": { "type": "string", "description": "Name of the referenced struct type" },
+        "nullable": { "type": "boolean", "default": false }
+      }
+    },
+
+    "FuncType": {
+      "type": "object",
+      "required": ["kind", "params", "result"],
+      "properties": {
+        "kind": { "const": "func" },
+        "params": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/TypedParam" }
+        },
+        "result": { "$ref": "#/definitions/Type" }
+      }
+    },
+
+    "StructType": {
+      "type": "object",
+      "required": ["kind", "name", "fields"],
+      "properties": {
+        "kind": { "const": "struct" },
+        "name": { "type": "string" },
+        "fields": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/Field" }
+        }
+      }
+    },
+
+    "AnyType": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "const": "any" }
+      }
+    },
+
+    "TypedParam": {
+      "type": "object",
+      "required": ["name", "type"],
+      "properties": {
+        "name": { "type": "string" },
+        "type": { "$ref": "#/definitions/Type" }
+      }
+    },
+
+    "Field": {
+      "type": "object",
+      "required": ["name", "type"],
+      "properties": {
+        "name": { "type": "string" },
+        "type": { "$ref": "#/definitions/Type" },
+        "mutable": { "type": "boolean", "default": false }
+      }
+    },
+
+    "TypeEnvironment": {
+      "type": "object",
+      "required": ["bindings"],
+      "properties": {
+        "bindings": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/definitions/Type" }
+        },
+        "structs": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/definitions/StructType" }
+        },
+        "parent": {
+          "description": "Reference to parent scope (not serialized)",
+          "type": "null"
+        }
+      }
+    }
+  },
+
+  "type": "object",
+  "$ref": "#/definitions/Type"
+}

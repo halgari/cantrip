@@ -1,0 +1,131 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "cantrip-ast",
+  "title": "Cantrip AST Schema",
+  "description": "Abstract Syntax Tree representation for Cantrip source code",
+
+  "definitions": {
+    "Expr": {
+      "oneOf": [
+        { "$ref": "#/definitions/Literal" },
+        { "$ref": "#/definitions/Symbol" },
+        { "$ref": "#/definitions/List" },
+        { "$ref": "#/definitions/Vector" },
+        { "$ref": "#/definitions/Quote" },
+        { "$ref": "#/definitions/Quasiquote" },
+        { "$ref": "#/definitions/Unquote" },
+        { "$ref": "#/definitions/UnquoteSplice" }
+      ]
+    },
+
+    "Literal": {
+      "type": "object",
+      "required": ["kind", "value", "type"],
+      "properties": {
+        "kind": { "const": "literal" },
+        "value": {
+          "oneOf": [
+            { "type": "integer" },
+            { "type": "number" },
+            { "type": "string" }
+          ]
+        },
+        "type": { "$ref": "#/definitions/PrimitiveType" },
+        "loc": { "$ref": "#/definitions/SourceLocation" }
+      }
+    },
+
+    "Symbol": {
+      "type": "object",
+      "required": ["kind", "name"],
+      "properties": {
+        "kind": { "const": "symbol" },
+        "name": { "type": "string" },
+        "loc": { "$ref": "#/definitions/SourceLocation" }
+      }
+    },
+
+    "List": {
+      "type": "object",
+      "required": ["kind", "elements"],
+      "properties": {
+        "kind": { "const": "list" },
+        "elements": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/Expr" }
+        },
+        "loc": { "$ref": "#/definitions/SourceLocation" }
+      }
+    },
+
+    "Vector": {
+      "type": "object",
+      "required": ["kind", "elements"],
+      "properties": {
+        "kind": { "const": "vector" },
+        "elements": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/Expr" }
+        },
+        "loc": { "$ref": "#/definitions/SourceLocation" }
+      }
+    },
+
+    "Quote": {
+      "type": "object",
+      "required": ["kind", "form"],
+      "properties": {
+        "kind": { "const": "quote" },
+        "form": { "$ref": "#/definitions/Expr" },
+        "loc": { "$ref": "#/definitions/SourceLocation" }
+      }
+    },
+
+    "Quasiquote": {
+      "type": "object",
+      "required": ["kind", "form"],
+      "properties": {
+        "kind": { "const": "quasiquote" },
+        "form": { "$ref": "#/definitions/Expr" },
+        "loc": { "$ref": "#/definitions/SourceLocation" }
+      }
+    },
+
+    "Unquote": {
+      "type": "object",
+      "required": ["kind", "form"],
+      "properties": {
+        "kind": { "const": "unquote" },
+        "form": { "$ref": "#/definitions/Expr" },
+        "loc": { "$ref": "#/definitions/SourceLocation" }
+      }
+    },
+
+    "UnquoteSplice": {
+      "type": "object",
+      "required": ["kind", "form"],
+      "properties": {
+        "kind": { "const": "unquote-splice" },
+        "form": { "$ref": "#/definitions/Expr" },
+        "loc": { "$ref": "#/definitions/SourceLocation" }
+      }
+    },
+
+    "PrimitiveType": {
+      "enum": ["i32", "i64", "f32", "f64", "string", "symbol"]
+    },
+
+    "SourceLocation": {
+      "type": "object",
+      "required": ["line", "column"],
+      "properties": {
+        "line": { "type": "integer", "minimum": 1 },
+        "column": { "type": "integer", "minimum": 1 },
+        "file": { "type": "string" }
+      }
+    }
+  },
+
+  "type": "object",
+  "$ref": "#/definitions/Expr"
+}

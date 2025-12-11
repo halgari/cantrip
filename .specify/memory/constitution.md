@@ -1,50 +1,122 @@
-# [PROJECT_NAME] Constitution
-<!-- Example: Spec Constitution, TaskFlow Constitution, etc. -->
+<!--
+  SYNC IMPACT REPORT
+  ==================
+  Version change: N/A (initial) → 1.0.0
+
+  Modified principles: N/A (initial creation)
+
+  Added sections:
+  - Core Principles (5 principles defined)
+  - Runtime & Memory Constraints
+  - Development Workflow
+  - Governance
+
+  Removed sections: N/A (initial creation)
+
+  Templates requiring updates:
+  - .specify/templates/plan-template.md: ✅ No changes required (generic template)
+  - .specify/templates/spec-template.md: ✅ No changes required (generic template)
+  - .specify/templates/tasks-template.md: ✅ No changes required (generic template)
+  - .specify/templates/commands/*.md: ✅ No command files present
+
+  Follow-up TODOs: None
+-->
+
+# Cantrip Constitution
 
 ## Core Principles
 
-### [PRINCIPLE_1_NAME]
-<!-- Example: I. Library-First -->
-[PRINCIPLE_1_DESCRIPTION]
-<!-- Example: Every feature starts as a standalone library; Libraries must be self-contained, independently testable, documented; Clear purpose required - no organizational-only libraries -->
+### I. Substrate-First Design
 
-### [PRINCIPLE_2_NAME]
-<!-- Example: II. CLI Interface -->
-[PRINCIPLE_2_DESCRIPTION]
-<!-- Example: Every library exposes functionality via CLI; Text in/out protocol: stdin/args → stdout, errors → stderr; Support JSON + human-readable formats -->
+All features MUST be designed with the primary goal of supporting other language runtimes
+built on top of Cantrip. Design decisions prioritize extensibility and composability over
+end-user ergonomics. Features that benefit only direct Cantrip users MUST be justified
+against the substrate use case.
 
-### [PRINCIPLE_3_NAME]
-<!-- Example: III. Test-First (NON-NEGOTIABLE) -->
-[PRINCIPLE_3_DESCRIPTION]
-<!-- Example: TDD mandatory: Tests written → User approved → Tests fail → Then implement; Red-Green-Refactor cycle strictly enforced -->
+**Rationale**: Cantrip exists to enable language implementers, not primarily as an
+end-user language. Every feature should answer: "How does this help someone build
+a language runtime on WASM?"
 
-### [PRINCIPLE_4_NAME]
-<!-- Example: IV. Integration Testing -->
-[PRINCIPLE_4_DESCRIPTION]
-<!-- Example: Focus areas requiring integration tests: New library contract tests, Contract changes, Inter-service communication, Shared schemas -->
+### II. Minimal Core, Maximum Capability
 
-### [PRINCIPLE_5_NAME]
-<!-- Example: V. Observability, VI. Versioning & Breaking Changes, VII. Simplicity -->
-[PRINCIPLE_5_DESCRIPTION]
-<!-- Example: Text I/O ensures debuggability; Structured logging required; Or: MAJOR.MINOR.BUILD format; Or: Start simple, YAGNI principles -->
+The core language MUST remain small and targeted. New primitives are added only when they
+cannot be expressed through existing mechanisms. The feature set is:
+- Multishot multi-prompt delimited continuations (control flow substrate)
+- Closures (function abstraction substrate)
+- Garbage collection via wasmgc (memory management substrate)
+- Runtime code generation and compilation (metaprogramming substrate)
 
-## [SECTION_2_NAME]
-<!-- Example: Additional Constraints, Security Requirements, Performance Standards, etc. -->
+Additional features MUST demonstrate they serve the substrate mission before inclusion.
 
-[SECTION_2_CONTENT]
-<!-- Example: Technology stack requirements, compliance standards, deployment policies, etc. -->
+**Rationale**: A minimal core reduces implementation complexity, improves portability,
+and makes Cantrip easier to reason about for language implementers building on top of it.
 
-## [SECTION_3_NAME]
-<!-- Example: Development Workflow, Review Process, Quality Gates, etc. -->
+### III. WASM Compatibility First
 
-[SECTION_3_CONTENT]
-<!-- Example: Code review requirements, testing gates, deployment approval process, etc. -->
+All language features MUST compile to valid WASM that runs on standard WASM runtimes.
+Features that require non-standard WASM extensions MUST be clearly documented and
+gated behind feature flags. The wasmgc garbage collector is the sole exception as it
+is the chosen memory management strategy.
+
+**Rationale**: Cantrip's value proposition depends on broad WASM runtime compatibility.
+Non-portable features undermine the substrate mission.
+
+### IV. Explicit Over Implicit
+
+Runtime behavior MUST be predictable and explicit. Implicit conversions, hidden
+allocations, and magic behavior are prohibited. Continuation capture and resumption
+points MUST be syntactically visible. Memory allocation patterns MUST be
+documentable and predictable.
+
+**Rationale**: Language implementers building on Cantrip need to reason precisely
+about runtime behavior to implement their own semantics correctly.
+
+### V. Correctness Before Performance
+
+Implementation correctness takes precedence over optimization. Performance
+improvements MUST NOT alter observable semantics. Optimizations MUST be validated
+against a comprehensive test suite covering continuation behavior, closure
+semantics, and garbage collection interactions.
+
+**Rationale**: Subtle bugs in a substrate language propagate to all languages built
+on top of it. A correct but slower implementation is more valuable than a fast but
+subtly broken one.
+
+## Runtime & Memory Constraints
+
+The following constraints apply to all Cantrip development:
+
+- **Memory Model**: All heap allocation flows through wasmgc. Manual memory management
+  is not exposed to user code. Stack allocation follows WASM conventions.
+- **Continuation Semantics**: Delimited continuations MUST support multishot behavior.
+  Captured continuations MUST be serializable to enable persistence and migration.
+- **Code Generation**: Runtime-generated code MUST be validated before execution.
+  Generated code has the same capabilities and restrictions as static code.
+- **Error Handling**: Runtime errors MUST be catchable through the continuation
+  mechanism. Uncaught errors MUST provide meaningful diagnostic information.
+
+## Development Workflow
+
+- **Testing**: All continuation and closure behavior MUST have corresponding tests.
+  Tests MUST cover multishot scenarios and continuation interaction edge cases.
+- **Documentation**: Public APIs MUST document continuation capture behavior and
+  memory allocation characteristics.
+- **Backwards Compatibility**: Changes to core semantics require a deprecation period.
+  Breaking changes MUST be justified against the substrate mission.
 
 ## Governance
-<!-- Example: Constitution supersedes all other practices; Amendments require documentation, approval, migration plan -->
 
-[GOVERNANCE_RULES]
-<!-- Example: All PRs/reviews must verify compliance; Complexity must be justified; Use [GUIDANCE_FILE] for runtime development guidance -->
+This constitution defines non-negotiable principles for Cantrip development. All
+contributions MUST comply with these principles.
 
-**Version**: [CONSTITUTION_VERSION] | **Ratified**: [RATIFICATION_DATE] | **Last Amended**: [LAST_AMENDED_DATE]
-<!-- Example: Version: 2.1.1 | Ratified: 2025-06-13 | Last Amended: 2025-07-16 -->
+**Amendment Process**:
+1. Proposed amendments MUST include rationale tied to the substrate mission
+2. Amendments require documentation of impact on existing language implementations
+3. Version increments follow semantic versioning (MAJOR.MINOR.PATCH)
+
+**Compliance**:
+- Pull requests MUST be reviewed for constitutional compliance
+- Violations MUST be resolved before merge
+- Complexity beyond the minimal core MUST be justified in writing
+
+**Version**: 1.0.0 | **Ratified**: 2025-12-10 | **Last Amended**: 2025-12-10
