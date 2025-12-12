@@ -1,0 +1,1241 @@
+;; Cantrip Self-Hosted Compiler - Stage 1
+;; A minimal Cantrip-to-WAT compiler written in Cantrip
+;;
+;; Memory layout:
+;;   0x00000-0x0FFFF: Input buffer (64KB source code)
+;;   0x10000-0x2FFFF: Output buffer (128KB WAT output)
+;;   0x30000-0x6FFFF: Heap for AST and symbol table
+;;   0x70000+:        Global state storage
+
+;; ============================================================================
+;; Constants
+;; ============================================================================
+
+;; Memory regions
+(defn INPUT-START [] 0)
+(defn INPUT-SIZE [] 65536)
+(defn OUTPUT-START [] 65536)
+(defn OUTPUT-SIZE [] 131072)
+(defn HEAP-START [] 196608)
+
+;; Global state addresses (above heap at 0x70000 = 458752)
+(defn ADDR-INPUT-POS [] 458752)
+(defn ADDR-INPUT-LEN [] 458756)
+(defn ADDR-OUTPUT-POS [] 458760)
+(defn ADDR-HEAP-PTR [] 458764)
+(defn ADDR-LINE [] 458768)
+(defn ADDR-COL [] 458772)
+(defn ADDR-TOKEN-TYPE [] 458776)
+(defn ADDR-TOKEN-START [] 458780)
+(defn ADDR-TOKEN-LEN [] 458784)
+
+;; Token types
+(defn TOK-EOF [] 0)
+(defn TOK-LPAREN [] 1)
+(defn TOK-RPAREN [] 2)
+(defn TOK-LBRACKET [] 3)
+(defn TOK-RBRACKET [] 4)
+(defn TOK-SYMBOL [] 5)
+(defn TOK-NUMBER [] 6)
+(defn TOK-STRING [] 7)
+
+;; AST node types
+(defn AST-NIL [] 0)
+(defn AST-CONS [] 1)
+(defn AST-SYMBOL [] 2)
+(defn AST-NUMBER [] 3)
+(defn AST-STRING [] 4)
+(defn AST-VECTOR [] 5)
+
+;; ============================================================================
+;; Global State Accessors
+;; ============================================================================
+
+(defn get-input-pos [] (ld (ADDR-INPUT-POS)))
+(defn set-input-pos [p i32] (st (ADDR-INPUT-POS) p))
+
+(defn get-input-len [] (ld (ADDR-INPUT-LEN)))
+(defn set-input-len [n i32] (st (ADDR-INPUT-LEN) n))
+
+(defn get-output-pos [] (ld (ADDR-OUTPUT-POS)))
+(defn set-output-pos [p i32] (st (ADDR-OUTPUT-POS) p))
+
+(defn get-heap-ptr [] (ld (ADDR-HEAP-PTR)))
+(defn set-heap-ptr [p i32] (st (ADDR-HEAP-PTR) p))
+
+(defn get-line [] (ld (ADDR-LINE)))
+(defn set-line [n i32] (st (ADDR-LINE) n))
+
+(defn get-col [] (ld (ADDR-COL)))
+(defn set-col [n i32] (st (ADDR-COL) n))
+
+(defn get-token-type [] (ld (ADDR-TOKEN-TYPE)))
+(defn set-token-type [t i32] (st (ADDR-TOKEN-TYPE) t))
+
+(defn get-token-start [] (ld (ADDR-TOKEN-START)))
+(defn set-token-start [p i32] (st (ADDR-TOKEN-START) p))
+
+(defn get-token-len [] (ld (ADDR-TOKEN-LEN)))
+(defn set-token-len [n i32] (st (ADDR-TOKEN-LEN) n))
+
+;; ============================================================================
+;; Memory Allocation
+;; ============================================================================
+
+(defn alloc [size i32]
+  (let [ptr (get-heap-ptr)]
+    (do
+      (set-heap-ptr (+ ptr size))
+      ptr)))
+
+(defn alloc-aligned [size i32]
+  (let [ptr (get-heap-ptr)
+        aligned (+ ptr (- 4 (- (+ ptr 3) (* (/ (+ ptr 3) 4) 4))))]
+    (do
+      (set-heap-ptr (+ aligned size))
+      aligned)))
+
+;; ============================================================================
+;; Input Stream
+;; ============================================================================
+
+(defn peek-byte []
+  (if (>= (get-input-pos) (get-input-len))
+      -1
+      (ld8 (+ (INPUT-START) (get-input-pos)))))
+
+(defn peek-ahead [n i32]
+  (let [pos (+ (get-input-pos) n)]
+    (if (>= pos (get-input-len))
+        -1
+        (ld8 (+ (INPUT-START) pos)))))
+
+(defn read-byte []
+  (let [b (peek-byte)]
+    (if (< b 0)
+        b
+        (do
+          (set-input-pos (+ (get-input-pos) 1))
+          (if (= b 10)
+              (do (set-line (+ (get-line) 1)) (set-col 1))
+              (set-col (+ (get-col) 1)))
+          b))))
+
+;; ============================================================================
+;; Output Stream
+;; ============================================================================
+
+(defn write-byte [b i32]
+  (let [pos (get-output-pos)]
+    (if (< pos (OUTPUT-SIZE))
+        (do
+          (st8 (+ (OUTPUT-START) pos) b)
+          (set-output-pos (+ pos 1))
+          1)
+        0)))
+
+(defn write-char [c i32] (write-byte c))
+(defn write-newline [] (write-byte 10))
+(defn write-space [] (write-byte 32))
+
+;; Write a string literal
+(defn write-str-literal [s0 i32 s1 i32 s2 i32 s3 i32 s4 i32 s5 i32 len i32]
+  (do
+    (if (> len 0) (write-byte s0) 0)
+    (if (> len 1) (write-byte s1) 0)
+    (if (> len 2) (write-byte s2) 0)
+    (if (> len 3) (write-byte s3) 0)
+    (if (> len 4) (write-byte s4) 0)
+    (if (> len 5) (write-byte s5) 0)
+    len))
+
+;; ============================================================================
+;; Character Classification
+;; ============================================================================
+
+(defn is-whitespace [c i32]
+  (if (= c 32) 1
+      (if (= c 9) 1
+          (if (= c 10) 1
+              (if (= c 13) 1 0)))))
+
+(defn is-digit [c i32]
+  (if (< c 48) 0
+      (if (> c 57) 0 1)))
+
+(defn is-alpha [c i32]
+  (if (< c 65) 0
+      (if (<= c 90) 1
+          (if (< c 97) 0
+              (if (<= c 122) 1 0)))))
+
+(defn is-symbol-start [c i32]
+  (if (is-alpha c) 1
+      (if (= c 45) 1
+          (if (= c 43) 1
+              (if (= c 42) 1
+                  (if (= c 47) 1
+                      (if (= c 60) 1
+                          (if (= c 62) 1
+                              (if (= c 61) 1 0)))))))))
+
+(defn is-symbol-char [c i32]
+  (if (is-symbol-start c) 1
+      (is-digit c)))
+
+;; ============================================================================
+;; Lexer
+;; ============================================================================
+
+(defn skip-whitespace []
+  (let [c (peek-byte)]
+    (if (< c 0) 0
+        (if (is-whitespace c)
+            (do (read-byte) (skip-whitespace))
+            0))))
+
+(defn skip-comment []
+  (let [c (peek-byte)]
+    (if (< c 0) 0
+        (if (= c 10) 0
+            (do (read-byte) (skip-comment))))))
+
+(defn skip-ws []
+  (do
+    (skip-whitespace)
+    (if (= (peek-byte) 59)
+        (do (skip-comment) (skip-ws))
+        0)))
+
+(defn next-token []
+  (do
+    (skip-ws)
+    (set-token-start (get-input-pos))
+    (let [c (peek-byte)]
+      (if (< c 0)
+          (do (set-token-type (TOK-EOF)) (set-token-len 0))
+          (if (= c 40)
+              (do (read-byte) (set-token-type (TOK-LPAREN)) (set-token-len 1))
+              (if (= c 41)
+                  (do (read-byte) (set-token-type (TOK-RPAREN)) (set-token-len 1))
+                  (if (= c 91)
+                      (do (read-byte) (set-token-type (TOK-LBRACKET)) (set-token-len 1))
+                      (if (= c 93)
+                          (do (read-byte) (set-token-type (TOK-RBRACKET)) (set-token-len 1))
+                          (if (is-digit c)
+                              (read-number-token)
+                              (if (= c 45)
+                                  (if (is-digit (peek-ahead 1))
+                                      (read-number-token)
+                                      (read-symbol-token))
+                                  (if (is-symbol-start c)
+                                      (read-symbol-token)
+                                      (do (set-token-type (TOK-EOF)) (set-token-len 0))))))))))
+    (get-token-type))))
+
+(defn read-symbol-token []
+  (let [start (get-input-pos)]
+    (do
+      (read-symbol-chars)
+      (set-token-type (TOK-SYMBOL))
+      (set-token-len (- (get-input-pos) start)))))
+
+(defn read-symbol-chars []
+  (let [c (peek-byte)]
+    (if (< c 0) 0
+        (if (is-symbol-char c)
+            (do (read-byte) (read-symbol-chars))
+            0))))
+
+(defn read-number-token []
+  (let [start (get-input-pos)]
+    (do
+      (if (= (peek-byte) 45) (read-byte) 0)
+      (read-digit-chars)
+      (set-token-type (TOK-NUMBER))
+      (set-token-len (- (get-input-pos) start)))))
+
+(defn read-digit-chars []
+  (let [c (peek-byte)]
+    (if (is-digit c)
+        (do (read-byte) (read-digit-chars))
+        0)))
+
+;; ============================================================================
+;; Initialization
+;; ============================================================================
+
+(defn init [input-len i32]
+  (do
+    (set-input-pos 0)
+    (set-input-len input-len)
+    (set-output-pos 0)
+    (set-heap-ptr (HEAP-START))
+    (set-line 1)
+    (set-col 1)
+    (set-token-type (TOK-EOF))
+    (set-token-start 0)
+    (set-token-len 0)
+    0))
+
+;; ============================================================================
+;; AST Node Operations
+;; ============================================================================
+
+;; AST node layout: 12 bytes
+;;   offset 0: type (i32)
+;;   offset 4: car/value (i32)
+;;   offset 8: cdr (i32)
+
+(defn make-node [type i32 car i32 cdr i32]
+  (let [ptr (alloc 12)]
+    (do
+      (st ptr type)
+      (st (+ ptr 4) car)
+      (st (+ ptr 8) cdr)
+      ptr)))
+
+(defn node-type [n i32] (ld n))
+(defn node-car [n i32] (ld (+ n 4)))
+(defn node-cdr [n i32] (ld (+ n 8)))
+
+(defn make-nil [] (make-node (AST-NIL) 0 0))
+(defn make-cons [car i32 cdr i32] (make-node (AST-CONS) car cdr))
+(defn make-number [val i32] (make-node (AST-NUMBER) val 0))
+(defn make-symbol [start i32 len i32] (make-node (AST-SYMBOL) start len))
+(defn make-vector [items i32] (make-node (AST-VECTOR) items 0))
+
+(defn is-nil [n i32] (= (node-type n) (AST-NIL)))
+(defn is-cons [n i32] (= (node-type n) (AST-CONS)))
+(defn is-number [n i32] (= (node-type n) (AST-NUMBER)))
+(defn is-symbol [n i32] (= (node-type n) (AST-SYMBOL)))
+(defn is-vector [n i32] (= (node-type n) (AST-VECTOR)))
+
+;; Get symbol start address and length
+(defn sym-start [n i32] (node-car n))
+(defn sym-len [n i32] (node-cdr n))
+
+;; ============================================================================
+;; Symbol Comparison
+;; ============================================================================
+
+;; Compare symbol against literal bytes
+(defn sym-eq-1 [n i32 c0 i32]
+  (if (= (sym-len n) 1)
+      (= (ld8 (+ (INPUT-START) (sym-start n))) c0)
+      0))
+
+(defn sym-eq-2 [n i32 c0 i32 c1 i32]
+  (if (= (sym-len n) 2)
+      (if (= (ld8 (+ (INPUT-START) (sym-start n))) c0)
+          (= (ld8 (+ (INPUT-START) (+ (sym-start n) 1))) c1)
+          0)
+      0))
+
+(defn sym-eq-3 [n i32 c0 i32 c1 i32 c2 i32]
+  (if (= (sym-len n) 3)
+      (if (= (ld8 (+ (INPUT-START) (sym-start n))) c0)
+          (if (= (ld8 (+ (INPUT-START) (+ (sym-start n) 1))) c1)
+              (= (ld8 (+ (INPUT-START) (+ (sym-start n) 2))) c2)
+              0)
+          0)
+      0))
+
+(defn sym-eq-4 [n i32 c0 i32 c1 i32 c2 i32 c3 i32]
+  (if (= (sym-len n) 4)
+      (if (= (ld8 (+ (INPUT-START) (sym-start n))) c0)
+          (if (= (ld8 (+ (INPUT-START) (+ (sym-start n) 1))) c1)
+              (if (= (ld8 (+ (INPUT-START) (+ (sym-start n) 2))) c2)
+                  (= (ld8 (+ (INPUT-START) (+ (sym-start n) 3))) c3)
+                  0)
+              0)
+          0)
+      0))
+
+;; Check for specific keywords
+;; defn = 100,101,102,110
+(defn is-defn [n i32] (sym-eq-4 n 100 101 102 110))
+;; let = 108,101,116
+(defn is-let [n i32] (sym-eq-3 n 108 101 116))
+;; if = 105,102
+(defn is-if [n i32] (sym-eq-2 n 105 102))
+;; do = 100,111
+(defn is-do [n i32] (sym-eq-2 n 100 111))
+;; Arithmetic: + - * / < > <= >= =
+(defn is-add [n i32] (sym-eq-1 n 43))
+(defn is-sub [n i32] (sym-eq-1 n 45))
+(defn is-mul [n i32] (sym-eq-1 n 42))
+(defn is-div [n i32] (sym-eq-1 n 47))
+(defn is-lt [n i32] (sym-eq-1 n 60))
+(defn is-gt [n i32] (sym-eq-1 n 62))
+(defn is-eq [n i32] (sym-eq-1 n 61))
+(defn is-le [n i32] (sym-eq-2 n 60 61))
+(defn is-ge [n i32] (sym-eq-2 n 62 61))
+;; Memory operations: ld st ld8 st8
+;; ld = 108,100; st = 115,116; ld8 = 108,100,56; st8 = 115,116,56
+(defn is-ld [n i32] (sym-eq-2 n 108 100))
+(defn is-st [n i32] (sym-eq-2 n 115 116))
+(defn is-ld8 [n i32] (sym-eq-3 n 108 100 56))
+(defn is-st8 [n i32] (sym-eq-3 n 115 116 56))
+
+;; ============================================================================
+;; Parser
+;; ============================================================================
+
+(defn parse-number []
+  (let [start (get-token-start)
+        len (get-token-len)]
+    (make-number (parse-int-at start len))))
+
+(defn parse-int-at [start i32 len i32]
+  (let [first-byte (ld8 (+ (INPUT-START) start))]
+    (if (= first-byte 45)
+        (- 0 (parse-digits (+ start 1) (- len 1) 0))
+        (parse-digits start len 0))))
+
+(defn parse-digits [pos i32 len i32 acc i32]
+  (if (<= len 0)
+      acc
+      (let [digit (- (ld8 (+ (INPUT-START) pos)) 48)]
+        (parse-digits (+ pos 1) (- len 1) (+ (* acc 10) digit)))))
+
+(defn parse-symbol []
+  (make-symbol (get-token-start) (get-token-len)))
+
+(defn parse-expr []
+  (let [tok (get-token-type)]
+    (if (= tok (TOK-NUMBER))
+        (let [n (parse-number)]
+          (do (next-token) n))
+        (if (= tok (TOK-SYMBOL))
+            (let [s (parse-symbol)]
+              (do (next-token) s))
+            (if (= tok (TOK-LPAREN))
+                (do (next-token) (parse-list))
+                (if (= tok (TOK-LBRACKET))
+                    (do (next-token) (parse-vector))
+                    (make-nil)))))))
+
+(defn parse-list []
+  (let [tok (get-token-type)]
+    (if (= tok (TOK-RPAREN))
+        (do (next-token) (make-nil))
+        (if (= tok (TOK-EOF))
+            (make-nil)
+            (let [first (parse-expr)]
+              (make-cons first (parse-list)))))))
+
+(defn parse-vector []
+  (make-vector (parse-vector-items)))
+
+(defn parse-vector-items []
+  (let [tok (get-token-type)]
+    (if (= tok (TOK-RBRACKET))
+        (do (next-token) (make-nil))
+        (if (= tok (TOK-EOF))
+            (make-nil)
+            (let [first (parse-expr)]
+              (make-cons first (parse-vector-items)))))))
+
+;; ============================================================================
+;; WAT Emitter Helpers
+;; ============================================================================
+
+(defn emit-module-start []
+  (do
+    (write-byte 40)   ;; (
+    (write-byte 109)  ;; m
+    (write-byte 111)  ;; o
+    (write-byte 100)  ;; d
+    (write-byte 117)  ;; u
+    (write-byte 108)  ;; l
+    (write-byte 101)  ;; e
+    (write-newline)
+    ;; (memory (export "memory") 1)
+    (write-space)
+    (write-space)
+    (write-byte 40)   ;; (
+    (write-byte 109)  ;; m
+    (write-byte 101)  ;; e
+    (write-byte 109)  ;; m
+    (write-byte 111)  ;; o
+    (write-byte 114)  ;; r
+    (write-byte 121)  ;; y
+    (write-space)
+    (write-byte 40)   ;; (
+    (write-byte 101)  ;; e
+    (write-byte 120)  ;; x
+    (write-byte 112)  ;; p
+    (write-byte 111)  ;; o
+    (write-byte 114)  ;; r
+    (write-byte 116)  ;; t
+    (write-space)
+    (write-byte 34)   ;; "
+    (write-byte 109)  ;; m
+    (write-byte 101)  ;; e
+    (write-byte 109)  ;; m
+    (write-byte 111)  ;; o
+    (write-byte 114)  ;; r
+    (write-byte 121)  ;; y
+    (write-byte 34)   ;; "
+    (write-byte 41)   ;; )
+    (write-space)
+    (write-byte 56)   ;; 8 (8 pages = 512KB)
+    (write-byte 41)   ;; )
+    (write-newline)))
+
+(defn emit-module-end []
+  (do
+    (write-byte 41)   ;; )
+    (write-newline)))
+
+;; Emit indentation (2 spaces per level)
+(defn emit-indent [level i32]
+  (if (<= level 0)
+      0
+      (do (write-space) (write-space) (emit-indent (- level 1)))))
+
+;; Emit an integer as decimal
+(defn emit-int [n i32]
+  (if (< n 0)
+      (do (write-byte 45) (emit-uint (- 0 n)))
+      (emit-uint n)))
+
+(defn emit-uint [n i32]
+  (if (< n 10)
+      (write-byte (+ 48 n))
+      (do (emit-uint (/ n 10))
+          (write-byte (+ 48 (- n (* (/ n 10) 10)))))))
+
+;; Emit bytes from input buffer (for symbol names)
+(defn emit-input-bytes [start i32 len i32]
+  (if (<= len 0)
+      0
+      (do (write-byte (ld8 (+ (INPUT-START) start)))
+          (emit-input-bytes (+ start 1) (- len 1)))))
+
+;; Emit WAT i32.const
+(defn emit-i32-const [n i32]
+  (do
+    (write-byte 40)   ;; (
+    (write-byte 105)  ;; i
+    (write-byte 51)   ;; 3
+    (write-byte 50)   ;; 2
+    (write-byte 46)   ;; .
+    (write-byte 99)   ;; c
+    (write-byte 111)  ;; o
+    (write-byte 110)  ;; n
+    (write-byte 115)  ;; s
+    (write-byte 116)  ;; t
+    (write-space)
+    (emit-int n)
+    (write-byte 41))) ;; )
+
+;; Emit WAT local.get
+(defn emit-local-get [name-start i32 name-len i32]
+  (do
+    (write-byte 40)   ;; (
+    (write-byte 108)  ;; l
+    (write-byte 111)  ;; o
+    (write-byte 99)   ;; c
+    (write-byte 97)   ;; a
+    (write-byte 108)  ;; l
+    (write-byte 46)   ;; .
+    (write-byte 103)  ;; g
+    (write-byte 101)  ;; e
+    (write-byte 116)  ;; t
+    (write-space)
+    (write-byte 36)   ;; $
+    (emit-input-bytes name-start name-len)
+    (write-byte 41))) ;; )
+
+;; Emit binary WAT operation
+(defn emit-binop [op-name i32 left i32 right i32]
+  (do
+    (write-byte 40)   ;; (
+    ;; Write operation name based on code
+    (if (= op-name 1) ;; add
+        (do (write-byte 105) (write-byte 51) (write-byte 50) (write-byte 46)
+            (write-byte 97) (write-byte 100) (write-byte 100))
+        (if (= op-name 2) ;; sub
+            (do (write-byte 105) (write-byte 51) (write-byte 50) (write-byte 46)
+                (write-byte 115) (write-byte 117) (write-byte 98))
+            (if (= op-name 3) ;; mul
+                (do (write-byte 105) (write-byte 51) (write-byte 50) (write-byte 46)
+                    (write-byte 109) (write-byte 117) (write-byte 108))
+                (if (= op-name 4) ;; div_s
+                    (do (write-byte 105) (write-byte 51) (write-byte 50) (write-byte 46)
+                        (write-byte 100) (write-byte 105) (write-byte 118) (write-byte 95) (write-byte 115))
+                    (if (= op-name 5) ;; lt_s
+                        (do (write-byte 105) (write-byte 51) (write-byte 50) (write-byte 46)
+                            (write-byte 108) (write-byte 116) (write-byte 95) (write-byte 115))
+                        (if (= op-name 6) ;; gt_s
+                            (do (write-byte 105) (write-byte 51) (write-byte 50) (write-byte 46)
+                                (write-byte 103) (write-byte 116) (write-byte 95) (write-byte 115))
+                            (if (= op-name 7) ;; le_s
+                                (do (write-byte 105) (write-byte 51) (write-byte 50) (write-byte 46)
+                                    (write-byte 108) (write-byte 101) (write-byte 95) (write-byte 115))
+                                (if (= op-name 8) ;; ge_s
+                                    (do (write-byte 105) (write-byte 51) (write-byte 50) (write-byte 46)
+                                        (write-byte 103) (write-byte 101) (write-byte 95) (write-byte 115))
+                                    (if (= op-name 9) ;; eq
+                                        (do (write-byte 105) (write-byte 51) (write-byte 50) (write-byte 46)
+                                            (write-byte 101) (write-byte 113))
+                                        0)))))))))
+    (write-space)
+    (emit-expr left)
+    (write-space)
+    (emit-expr right)
+    (write-byte 41))) ;; )
+
+;; Emit memory load: (i32.load addr)
+(defn emit-mem-load [addr-expr i32]
+  (do
+    (write-byte 40)   ;; (
+    (write-byte 105)  ;; i
+    (write-byte 51)   ;; 3
+    (write-byte 50)   ;; 2
+    (write-byte 46)   ;; .
+    (write-byte 108)  ;; l
+    (write-byte 111)  ;; o
+    (write-byte 97)   ;; a
+    (write-byte 100)  ;; d
+    (write-space)
+    (emit-expr addr-expr)
+    (write-byte 41))) ;; )
+
+;; Emit memory load8: (i32.load8_u addr)
+(defn emit-mem-load8 [addr-expr i32]
+  (do
+    (write-byte 40)   ;; (
+    (write-byte 105)  ;; i
+    (write-byte 51)   ;; 3
+    (write-byte 50)   ;; 2
+    (write-byte 46)   ;; .
+    (write-byte 108)  ;; l
+    (write-byte 111)  ;; o
+    (write-byte 97)   ;; a
+    (write-byte 100)  ;; d
+    (write-byte 56)   ;; 8
+    (write-byte 95)   ;; _
+    (write-byte 117)  ;; u
+    (write-space)
+    (emit-expr addr-expr)
+    (write-byte 41))) ;; )
+
+;; Emit memory store: (block (result i32) (i32.store addr val) (i32.const 0))
+(defn emit-mem-store [addr-expr i32 val-expr i32]
+  (do
+    (write-byte 40)   ;; (
+    (write-byte 98)   ;; b
+    (write-byte 108)  ;; l
+    (write-byte 111)  ;; o
+    (write-byte 99)   ;; c
+    (write-byte 107)  ;; k
+    (write-space)
+    (write-byte 40)   ;; (
+    (write-byte 114)  ;; r
+    (write-byte 101)  ;; e
+    (write-byte 115)  ;; s
+    (write-byte 117)  ;; u
+    (write-byte 108)  ;; l
+    (write-byte 116)  ;; t
+    (write-space)
+    (write-byte 105)  ;; i
+    (write-byte 51)   ;; 3
+    (write-byte 50)   ;; 2
+    (write-byte 41)   ;; )
+    (write-space)
+    (write-byte 40)   ;; (
+    (write-byte 105)  ;; i
+    (write-byte 51)   ;; 3
+    (write-byte 50)   ;; 2
+    (write-byte 46)   ;; .
+    (write-byte 115)  ;; s
+    (write-byte 116)  ;; t
+    (write-byte 111)  ;; o
+    (write-byte 114)  ;; r
+    (write-byte 101)  ;; e
+    (write-space)
+    (emit-expr addr-expr)
+    (write-space)
+    (emit-expr val-expr)
+    (write-byte 41)   ;; )
+    (write-space)
+    (write-byte 40)   ;; (
+    (write-byte 105)  ;; i
+    (write-byte 51)   ;; 3
+    (write-byte 50)   ;; 2
+    (write-byte 46)   ;; .
+    (write-byte 99)   ;; c
+    (write-byte 111)  ;; o
+    (write-byte 110)  ;; n
+    (write-byte 115)  ;; s
+    (write-byte 116)  ;; t
+    (write-space)
+    (write-byte 48)   ;; 0
+    (write-byte 41)   ;; )
+    (write-byte 41))) ;; )
+
+;; Emit memory store8: (block (result i32) (i32.store8 addr val) (i32.const 0))
+(defn emit-mem-store8 [addr-expr i32 val-expr i32]
+  (do
+    (write-byte 40)   ;; (
+    (write-byte 98)   ;; b
+    (write-byte 108)  ;; l
+    (write-byte 111)  ;; o
+    (write-byte 99)   ;; c
+    (write-byte 107)  ;; k
+    (write-space)
+    (write-byte 40)   ;; (
+    (write-byte 114)  ;; r
+    (write-byte 101)  ;; e
+    (write-byte 115)  ;; s
+    (write-byte 117)  ;; u
+    (write-byte 108)  ;; l
+    (write-byte 116)  ;; t
+    (write-space)
+    (write-byte 105)  ;; i
+    (write-byte 51)   ;; 3
+    (write-byte 50)   ;; 2
+    (write-byte 41)   ;; )
+    (write-space)
+    (write-byte 40)   ;; (
+    (write-byte 105)  ;; i
+    (write-byte 51)   ;; 3
+    (write-byte 50)   ;; 2
+    (write-byte 46)   ;; .
+    (write-byte 115)  ;; s
+    (write-byte 116)  ;; t
+    (write-byte 111)  ;; o
+    (write-byte 114)  ;; r
+    (write-byte 101)  ;; e
+    (write-byte 56)   ;; 8
+    (write-space)
+    (emit-expr addr-expr)
+    (write-space)
+    (emit-expr val-expr)
+    (write-byte 41)   ;; )
+    (write-space)
+    (write-byte 40)   ;; (
+    (write-byte 105)  ;; i
+    (write-byte 51)   ;; 3
+    (write-byte 50)   ;; 2
+    (write-byte 46)   ;; .
+    (write-byte 99)   ;; c
+    (write-byte 111)  ;; o
+    (write-byte 110)  ;; n
+    (write-byte 115)  ;; s
+    (write-byte 116)  ;; t
+    (write-space)
+    (write-byte 48)   ;; 0
+    (write-byte 41)   ;; )
+    (write-byte 41))) ;; )
+
+;; ============================================================================
+;; Code Generation
+;; ============================================================================
+
+(defn emit-expr [node i32]
+  (if (is-number node)
+      (emit-i32-const (node-car node))
+      (if (is-symbol node)
+          (emit-local-get (sym-start node) (sym-len node))
+          (if (is-cons node)
+              (emit-call-or-special node)
+              0))))
+
+(defn emit-call-or-special [node i32]
+  (let [head (node-car node)
+        args (node-cdr node)]
+    (if (is-symbol head)
+        (emit-special-or-call head args)
+        (emit-call head args))))
+
+(defn emit-special-or-call [head i32 args i32]
+  ;; Check for special forms and operators
+  (if (is-if head)
+      (emit-if args)
+      (if (is-do head)
+          (emit-do args)
+          (if (is-let head)
+              (emit-let args)
+              (if (is-ld8 head)
+                  (emit-mem-load8 (node-car args))
+                  (if (is-st8 head)
+                      (emit-mem-store8 (node-car args) (node-car (node-cdr args)))
+                      (if (is-ld head)
+                          (emit-mem-load (node-car args))
+                          (if (is-st head)
+                              (emit-mem-store (node-car args) (node-car (node-cdr args)))
+                              (if (is-add head)
+                                  (emit-binop 1 (node-car args) (node-car (node-cdr args)))
+                                  (if (is-sub head)
+                                      (emit-binop 2 (node-car args) (node-car (node-cdr args)))
+                                      (if (is-mul head)
+                                          (emit-binop 3 (node-car args) (node-car (node-cdr args)))
+                                          (if (is-div head)
+                                              (emit-binop 4 (node-car args) (node-car (node-cdr args)))
+                                              (if (is-lt head)
+                                                  (emit-binop 5 (node-car args) (node-car (node-cdr args)))
+                                                  (if (is-gt head)
+                                                      (emit-binop 6 (node-car args) (node-car (node-cdr args)))
+                                                      (if (is-le head)
+                                                          (emit-binop 7 (node-car args) (node-car (node-cdr args)))
+                                                          (if (is-ge head)
+                                                              (emit-binop 8 (node-car args) (node-car (node-cdr args)))
+                                                              (if (is-eq head)
+                                                                  (emit-binop 9 (node-car args) (node-car (node-cdr args)))
+                                                                  (emit-call head args))))))))))))))))))
+
+(defn emit-if [args i32]
+  (let [cond-expr (node-car args)
+        then-expr (node-car (node-cdr args))
+        else-expr (node-car (node-cdr (node-cdr args)))]
+    (do
+      (write-byte 40)   ;; (
+      (write-byte 105)  ;; i
+      (write-byte 102)  ;; f
+      (write-space)
+      (write-byte 40)   ;; (
+      (write-byte 114)  ;; r
+      (write-byte 101)  ;; e
+      (write-byte 115)  ;; s
+      (write-byte 117)  ;; u
+      (write-byte 108)  ;; l
+      (write-byte 116)  ;; t
+      (write-space)
+      (write-byte 105)  ;; i
+      (write-byte 51)   ;; 3
+      (write-byte 50)   ;; 2
+      (write-byte 41)   ;; )
+      (write-space)
+      (emit-expr cond-expr)
+      (write-space)
+      (write-byte 40)   ;; (
+      (write-byte 116)  ;; t
+      (write-byte 104)  ;; h
+      (write-byte 101)  ;; e
+      (write-byte 110)  ;; n
+      (write-space)
+      (emit-expr then-expr)
+      (write-byte 41)   ;; )
+      (write-space)
+      (write-byte 40)   ;; (
+      (write-byte 101)  ;; e
+      (write-byte 108)  ;; l
+      (write-byte 115)  ;; s
+      (write-byte 101)  ;; e
+      (write-space)
+      (emit-expr else-expr)
+      (write-byte 41)   ;; )
+      (write-byte 41))));; )
+
+(defn emit-do [args i32]
+  (do
+    (write-byte 40)   ;; (
+    (write-byte 98)   ;; b
+    (write-byte 108)  ;; l
+    (write-byte 111)  ;; o
+    (write-byte 99)   ;; c
+    (write-byte 107)  ;; k
+    (write-space)
+    (write-byte 40)   ;; (
+    (write-byte 114)  ;; r
+    (write-byte 101)  ;; e
+    (write-byte 115)  ;; s
+    (write-byte 117)  ;; u
+    (write-byte 108)  ;; l
+    (write-byte 116)  ;; t
+    (write-space)
+    (write-byte 105)  ;; i
+    (write-byte 51)   ;; 3
+    (write-byte 50)   ;; 2
+    (write-byte 41)   ;; )
+    (emit-do-body args)
+    (write-byte 41)));; )
+
+(defn emit-do-body [args i32]
+  (if (is-nil args)
+      0
+      (if (is-nil (node-cdr args))
+          ;; Last expression - emit it (its value becomes block result)
+          (do (write-space) (emit-expr (node-car args)))
+          ;; Not last - emit and drop
+          (do
+            (write-space)
+            (write-byte 40)   ;; (
+            (write-byte 100)  ;; d
+            (write-byte 114)  ;; r
+            (write-byte 111)  ;; o
+            (write-byte 112)  ;; p
+            (write-space)
+            (emit-expr (node-car args))
+            (write-byte 41)   ;; )
+            (emit-do-body (node-cdr args))))))
+
+(defn emit-let [args i32]
+  (let [bindings (node-car args)
+        body (node-cdr args)]
+    (emit-let-body bindings body)))
+
+(defn emit-let-body [bindings i32 body i32]
+  ;; For now, emit as block with local.set for each binding
+  ;; bindings is a vector node, get its items
+  (let [binding-list (node-car bindings)]
+    (do
+      (write-byte 40)   ;; (
+      (write-byte 98)   ;; b
+      (write-byte 108)  ;; l
+      (write-byte 111)  ;; o
+      (write-byte 99)   ;; c
+      (write-byte 107)  ;; k
+      (write-space)
+      (write-byte 40)   ;; (
+      (write-byte 114)  ;; r
+      (write-byte 101)  ;; e
+      (write-byte 115)  ;; s
+      (write-byte 117)  ;; u
+      (write-byte 108)  ;; l
+      (write-byte 116)  ;; t
+      (write-space)
+      (write-byte 105)  ;; i
+      (write-byte 51)   ;; 3
+      (write-byte 50)   ;; 2
+      (write-byte 41)   ;; )
+      (emit-let-bindings binding-list)
+      (emit-let-body-exprs body)
+      (write-byte 41))));; )
+
+(defn emit-let-bindings [bindings i32]
+  ;; bindings is list of (name val name val ...)
+  (if (is-nil bindings)
+      0
+      (let [name (node-car bindings)
+            val (node-car (node-cdr bindings))
+            rest (node-cdr (node-cdr bindings))]
+        (do
+          (write-space)
+          (write-byte 40)   ;; (
+          (write-byte 108)  ;; l
+          (write-byte 111)  ;; o
+          (write-byte 99)   ;; c
+          (write-byte 97)   ;; a
+          (write-byte 108)  ;; l
+          (write-byte 46)   ;; .
+          (write-byte 115)  ;; s
+          (write-byte 101)  ;; e
+          (write-byte 116)  ;; t
+          (write-space)
+          (write-byte 36)   ;; $
+          (emit-input-bytes (sym-start name) (sym-len name))
+          (write-space)
+          (emit-expr val)
+          (write-byte 41)   ;; )
+          (emit-let-bindings rest)))))
+
+(defn emit-let-body-exprs [body i32]
+  (if (is-nil body)
+      0
+      (if (is-nil (node-cdr body))
+          (do (write-space) (emit-expr (node-car body)))
+          (do
+            (write-space)
+            (write-byte 40)   ;; (
+            (write-byte 100)  ;; d
+            (write-byte 114)  ;; r
+            (write-byte 111)  ;; o
+            (write-byte 112)  ;; p
+            (write-space)
+            (emit-expr (node-car body))
+            (write-byte 41)   ;; )
+            (emit-let-body-exprs (node-cdr body))))))
+
+(defn emit-call [fn-name i32 args i32]
+  (do
+    (write-byte 40)   ;; (
+    (write-byte 99)   ;; c
+    (write-byte 97)   ;; a
+    (write-byte 108)  ;; l
+    (write-byte 108)  ;; l
+    (write-space)
+    (write-byte 36)   ;; $
+    (emit-input-bytes (sym-start fn-name) (sym-len fn-name))
+    (emit-call-args args)
+    (write-byte 41))) ;; )
+
+(defn emit-call-args [args i32]
+  (if (is-nil args)
+      0
+      (do
+        (write-space)
+        (emit-expr (node-car args))
+        (emit-call-args (node-cdr args)))))
+
+;; ============================================================================
+;; Function Definition Emission
+;; ============================================================================
+
+(defn emit-defn [node i32]
+  ;; (defn name [params...] body...)
+  (let [args (node-cdr node)
+        name (node-car args)
+        rest1 (node-cdr args)
+        params (node-car rest1)
+        body (node-cdr rest1)]
+    (do
+      (write-space)
+      (write-space)
+      (write-byte 40)   ;; (
+      (write-byte 102)  ;; f
+      (write-byte 117)  ;; u
+      (write-byte 110)  ;; n
+      (write-byte 99)   ;; c
+      (write-space)
+      (write-byte 36)   ;; $
+      (emit-input-bytes (sym-start name) (sym-len name))
+      ;; Emit params with types
+      (emit-params (node-car params))
+      ;; Result type
+      (write-space)
+      (write-byte 40)   ;; (
+      (write-byte 114)  ;; r
+      (write-byte 101)  ;; e
+      (write-byte 115)  ;; s
+      (write-byte 117)  ;; u
+      (write-byte 108)  ;; l
+      (write-byte 116)  ;; t
+      (write-space)
+      (write-byte 105)  ;; i
+      (write-byte 51)   ;; 3
+      (write-byte 50)   ;; 2
+      (write-byte 41)   ;; )
+      (write-newline)
+      ;; Emit locals for let bindings
+      (emit-locals-for-body body)
+      ;; Emit body
+      (write-space)
+      (write-space)
+      (write-space)
+      (write-space)
+      (emit-body-exprs body)
+      (write-byte 41)   ;; )
+      (write-newline))))
+
+(defn emit-params [params i32]
+  ;; params is list of (name type name type ...)
+  (if (is-nil params)
+      0
+      (let [name (node-car params)
+            rest (node-cdr params)]
+        (if (is-nil rest)
+            ;; Just a name, no type - use i32
+            (do
+              (write-space)
+              (write-byte 40)   ;; (
+              (write-byte 112)  ;; p
+              (write-byte 97)   ;; a
+              (write-byte 114)  ;; r
+              (write-byte 97)   ;; a
+              (write-byte 109)  ;; m
+              (write-space)
+              (write-byte 36)   ;; $
+              (emit-input-bytes (sym-start name) (sym-len name))
+              (write-space)
+              (write-byte 105)  ;; i
+              (write-byte 51)   ;; 3
+              (write-byte 50)   ;; 2
+              (write-byte 41))  ;; )
+            (let [typ (node-car rest)
+                  rest2 (node-cdr rest)]
+              (do
+                (write-space)
+                (write-byte 40)   ;; (
+                (write-byte 112)  ;; p
+                (write-byte 97)   ;; a
+                (write-byte 114)  ;; r
+                (write-byte 97)   ;; a
+                (write-byte 109)  ;; m
+                (write-space)
+                (write-byte 36)   ;; $
+                (emit-input-bytes (sym-start name) (sym-len name))
+                (write-space)
+                (write-byte 105)  ;; i
+                (write-byte 51)   ;; 3
+                (write-byte 50)   ;; 2
+                (write-byte 41)   ;; )
+                (emit-params rest2)))))))
+
+(defn emit-body-exprs [body i32]
+  (if (is-nil body)
+      (emit-i32-const 0)
+      (if (is-nil (node-cdr body))
+          (emit-expr (node-car body))
+          (do
+            (write-byte 40)   ;; (
+            (write-byte 100)  ;; d
+            (write-byte 114)  ;; r
+            (write-byte 111)  ;; o
+            (write-byte 112)  ;; p
+            (write-space)
+            (emit-expr (node-car body))
+            (write-byte 41)   ;; )
+            (write-newline)
+            (write-space)
+            (write-space)
+            (write-space)
+            (write-space)
+            (emit-body-exprs (node-cdr body))))))
+
+;; Emit local declarations for let bindings in body
+(defn emit-locals-for-body [body i32]
+  (if (is-nil body)
+      0
+      (do
+        (emit-locals-in-expr (node-car body))
+        (emit-locals-for-body (node-cdr body)))))
+
+(defn emit-locals-in-expr [node i32]
+  (if (is-cons node)
+      (let [head (node-car node)]
+        (if (is-symbol head)
+            (if (is-let head)
+                (emit-locals-for-let (node-cdr node))
+                (emit-locals-in-list (node-cdr node)))
+            (emit-locals-in-list node)))
+      0))
+
+(defn emit-locals-in-list [list i32]
+  (if (is-nil list)
+      0
+      (do
+        (emit-locals-in-expr (node-car list))
+        (emit-locals-in-list (node-cdr list)))))
+
+(defn emit-locals-for-let [args i32]
+  (let [bindings (node-car args)
+        body (node-cdr args)]
+    (do
+      (emit-locals-from-bindings (node-car bindings))
+      (emit-locals-for-body body))))
+
+(defn emit-locals-from-bindings [bindings i32]
+  (if (is-nil bindings)
+      0
+      (let [name (node-car bindings)
+            rest (node-cdr bindings)]
+        (if (is-nil rest)
+            0
+            (let [val (node-car rest)
+                  rest2 (node-cdr rest)]
+              (do
+                (write-space)
+                (write-space)
+                (write-space)
+                (write-space)
+                (write-byte 40)   ;; (
+                (write-byte 108)  ;; l
+                (write-byte 111)  ;; o
+                (write-byte 99)   ;; c
+                (write-byte 97)   ;; a
+                (write-byte 108)  ;; l
+                (write-space)
+                (write-byte 36)   ;; $
+                (emit-input-bytes (sym-start name) (sym-len name))
+                (write-space)
+                (write-byte 105)  ;; i
+                (write-byte 51)   ;; 3
+                (write-byte 50)   ;; 2
+                (write-byte 41)   ;; )
+                (write-newline)
+                ;; Recursively check the value expression for nested lets
+                (emit-locals-in-expr val)
+                (emit-locals-from-bindings rest2)))))))
+
+;; ============================================================================
+;; Export Emission
+;; ============================================================================
+
+(defn emit-export [name i32]
+  (do
+    (write-space)
+    (write-space)
+    (write-byte 40)   ;; (
+    (write-byte 101)  ;; e
+    (write-byte 120)  ;; x
+    (write-byte 112)  ;; p
+    (write-byte 111)  ;; o
+    (write-byte 114)  ;; r
+    (write-byte 116)  ;; t
+    (write-space)
+    (write-byte 34)   ;; "
+    (emit-input-bytes (sym-start name) (sym-len name))
+    (write-byte 34)   ;; "
+    (write-space)
+    (write-byte 40)   ;; (
+    (write-byte 102)  ;; f
+    (write-byte 117)  ;; u
+    (write-byte 110)  ;; n
+    (write-byte 99)   ;; c
+    (write-space)
+    (write-byte 36)   ;; $
+    (emit-input-bytes (sym-start name) (sym-len name))
+    (write-byte 41)   ;; )
+    (write-byte 41)   ;; )
+    (write-newline)))
+
+;; ============================================================================
+;; Main Compile Entry Point
+;; ============================================================================
+
+(defn compile [input-len i32]
+  (do
+    (init input-len)
+    (emit-module-start)
+    (next-token)
+    (compile-toplevel-forms)
+    (emit-module-end)
+    (get-output-pos)))
+
+(defn compile-toplevel-forms []
+  (let [tok (get-token-type)]
+    (if (= tok (TOK-EOF))
+        0
+        (do
+          (compile-toplevel-form)
+          (compile-toplevel-forms)))))
+
+(defn compile-toplevel-form []
+  (let [form (parse-expr)]
+    (if (is-cons form)
+        (let [head (node-car form)]
+          (if (is-symbol head)
+              (if (is-defn head)
+                  (do
+                    (emit-defn form)
+                    (emit-export (node-car (node-cdr form))))
+                  0)
+              0))
+        0)))
+
+;; ============================================================================
+;; Test Functions
+;; ============================================================================
+
+;; Test lexer by counting tokens
+(defn count-tokens [input-len i32]
+  (do
+    (init input-len)
+    (count-tokens-loop 0)))
+
+(defn count-tokens-loop [count i32]
+  (let [tok (next-token)]
+    (if (= tok (TOK-EOF))
+        count
+        (count-tokens-loop (+ count 1)))))
+
+;; Test lexer - return type of first token
+(defn first-token-type [input-len i32]
+  (do
+    (init input-len)
+    (next-token)))
